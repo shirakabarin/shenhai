@@ -8,7 +8,8 @@ PDF/文档提取脚本 - S1阶段
 3. 自动识别章边界 → work/source_chNN.txt + chapter_boundaries.json
 4. 生成页面清单 → work/inventory.json
 
-支持格式：PDF, DOCX, EPUB
+支持格式：PDF（EPUB / FB2 / Markdown 请直接使用 scripts/prep.py）。
+注：本文件内置的 ocr_page_with_tesseract 为按需辅助工具函数，默认逐页提取不自动调用 OCR。
 
 ============================================================
 分章正则修复记录：
@@ -623,7 +624,7 @@ def save_chapter_boundaries(chapters: List[Dict], output_dir: Path):
 
 def main():
     parser = argparse.ArgumentParser(description="书籍翻译流水线 - 提取脚本 (S1)")
-    parser.add_argument("--source", required=True, help="源文件路径 (PDF/DOCX/EPUB)")
+    parser.add_argument("--source", required=True, help="源 PDF 文件路径（EPUB/FB2/MD 请使用 prep.py）")
     parser.add_argument("--root", required=True, help="项目根目录")
     parser.add_argument("--lang", default="auto", choices=["auto", "ru", "en", "pl", "de", "fr", "es", "it", "fi", "sv", "ja"], help="语种 (默认 auto 自动检测)")
     parser.add_argument("--book-title", default=None, help="书名 (默认取源文件名)")

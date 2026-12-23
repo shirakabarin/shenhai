@@ -53,8 +53,8 @@ metadata:
    # 5. 翻译：对话逐章精译，或用 batch 子命令（任意 OpenAI-Compatible API，不锁模型；建议快档初译 + 强推理档定名与精校）
    #    完成后记录 chunk 状态快照：
    python "{baseDir}/scripts/auto_pipeline.py" state record --root "<项目目录>" --all
-   # 6. 确定性后处理清洗（PUA 书名号替换、孤立页码剥离、Markdown 表格列错位修复）
-   python "{baseDir}/scripts/auto_pipeline.py" clean --file "<译稿.md>" --in-place
+   # 6. 确定性后处理清洗与破表只读诊断（默认输出新文件，严禁静默删年份或拼格）
+   python "{baseDir}/scripts/auto_pipeline.py" clean --file "<译稿.md>" --out "<清洗后.md>"
    # 7. 统一硬门禁核查（双语数字/术语 + 中文序数归一化 + 九项交付硬门禁）
    python "{baseDir}/scripts/auto_pipeline.py" check --root "<项目目录>" [--file "<终稿.md>" --source "<底本.md>"]
    # 8. 开源 Typst 成书（book/paper 双版式，默认纯开源字体，自定义字体通过 --font-dir 或 SHENHAI_FONT_DIR 挂载）

@@ -228,8 +228,6 @@ def clean_pdf_to_semantic_md(
                     buf = []
                 paras.append("__HEADING__" + s)
                 continue
-            if ln == lines[-1] and re.search(r"[a-zа-яё]\s+\d{1,3}$", s):
-                s = re.sub(r"\s+\d{1,3}$", "", s)
             if buf and buf[-1].endswith("-") and LOWER_START_RE.match(s):
                 buf[-1] = buf[-1][:-1] + s
             else:
@@ -283,6 +281,7 @@ def clean_fb2_to_semantic_md(fb2_path: Path, out_md: Path) -> tuple[str, int]:
         return tag.split("}")[-1]
 
     parts: list[str] = []
+    notes_parts: list[str] = []
 
     def walk_section(elem, depth: int = 1):
         for child in elem:
@@ -306,14 +305,38 @@ def clean_fb2_to_semantic_md(fb2_path: Path, out_md: Path) -> tuple[str, int]:
             elif tag == "section":
                 walk_section(child, depth + 1)
 
+    def walk_notes_body(body_elem):
+        idx = 1
+        for child in body_elem:
+            if strip_tag(child.tag) != "section":
+                continue
+            nid = child.attrib.get("id") or str(idx)
+            # 收集该注释 section 内的所有段落文本（跳过与 id 重复的纯数字 title）
+            ntexts = []
+            for sub in child:
+                stag = strip_tag(sub.tag)
+                if stag == "p":
+                    t = " ".join("".join(sub.itertext()).split())
+                    if t:
+                        ntexts.append(t)
+            if ntexts:
+                clean_id = re.sub(r"[^0-9A-Za-z_\-]", "", nid) or str(idx)
+                notes_parts.append(f"[^{clean_id}]: " + " ".join(ntexts))
+                idx += 1
+
     for body in root:
         if strip_tag(body.tag) == "body":
-            walk_section(body, 1)
+            bname = (body.attrib.get("name") or "").lower()
+            if bname == "notes":
+                walk_notes_body(body)
+            else:
+                walk_section(body, 1)
 
-    full_md = "\n\n".join(parts).strip() + "\n"
+    all_parts = parts + notes_parts
+    full_md = "\n\n".join(all_parts).strip() + "\n"
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text(full_md, encoding="utf-8")
-    return full_md, len(parts)
+    return full_md, len(all_parts)
 
 
 def split_blocks_preserving_fences(md_text: str) -> list[str]:
@@ -355,9 +378,12 @@ def tail_sentences(text: str, count: int = 2, max_chars: int = 360) -> str:
     return joined[-max_chars:]
 
 
-def build_semantic_chunks(md_text: str, chunks_dir: Path, max_chars: int = 2400) -> list[dict]:
+def build_semantic_chunks(md_text: str, chunks_dir: Path, max_chars: int = 2400, force: bool = False) -> list[dict]:
     chunks_dir.mkdir(parents=True, exist_ok=True)
-    for old in chunks_dir.glob("chunk_*.json"):
+    existing = list(chunks_dir.glob("chunk_*.json"))
+    if existing and not force:
+        raise FileExistsError(f"切片目录非空（已有 {len(existing)} 个 chunk_*.json），拒绝静默覆盖；如需重建请传 --force 或指定新目录: {chunks_dir}")
+    for old in existing:
         old.unlink()
 
     paras = split_blocks_preserving_fences(md_text)
@@ -419,6 +445,7 @@ def main() -> int:
     ap.add_argument("--start-page", type=int, default=1)
     ap.add_argument("--end-page", type=int, default=None)
     ap.add_argument("--max-chars", type=int, default=2400, help="单块最大字符数（默认 2400）")
+    ap.add_argument("--force", action="store_true", help="允许覆盖已有切片目录中的 chunk_*.json")
     args = ap.parse_args()
 
     cfg = {}
@@ -475,7 +502,11 @@ def main() -> int:
 
     if chunks_arg:
         cdir = Path(chunks_arg).expanduser().resolve()
-        chunks = build_semantic_chunks(md_text, cdir, max_chars=max_chars)
+        try:
+            chunks = build_semantic_chunks(md_text, cdir, max_chars=max_chars, force=args.force or bool(cfg.get("force", False)))
+        except FileExistsError as e:
+            print(f"[ERR] {e}")
+            return 5
         print(f"[OK] 语义切块完成: {cdir} ({len(chunks)} 块, max_chars={max_chars})")
 
     return 0

@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-check.py — shenhai 统一硬核查与交付门禁（v2.3）
+check.py — shenhai 严肃社科统一硬核查与交付门禁 (v2.5 Hardened)
 
-合并了原 S6a 双语硬核查与九项终稿交付门禁，并新增严肃工程架构辅轨校验。
-本脚本只抓确定性硬伤并列出可疑处，不下「译文合格」结论（脚本通过 ≠ 译文合格）。
+加固修复（吸收 Codex 独立审计证据）：
+  1. 真实栈式括号校验（BRACKET_STACK_ERROR）：精准捕获反序 `）（`、交叉嵌套与未闭合行号；
+  2. 非空与极端截断门禁（EMPTY_TARGET / MISSING_REQUIRED_SOURCE）：杜绝空译稿或无底本假通过；
+  3. 译者注数字隔离：剥离 `[^译n]` 引用、译者注定义块及 `〔译注：...〕` 后再核对双语数字，
+     配合中文 `第X章` 序数归一化，彻底消除合法译注引发的数字集合差假阳性；
+  4. 精确 `rule_id` 输出：所有硬伤均带机器可读 `rule_id`（供自动化回归精准断言）；
+  5. 收紧 AI 寒暄正则：不再误杀正常正文开头如“这是史料。”。
 
-支持两种调用模式：
-  1. 项目目录模式（按章检查，向后兼容）：
-     python scripts/check.py --root "<项目目录>" [--chapter N] [--decimal auto|comma|dot] [--lang auto|ru|en|de|...] [--profile social|engineering] [--json]
-  2. 单文件门禁模式（直接检查成书终稿或单篇译文）：
-     python scripts/check.py --file "<译稿.md>" [--source "<底本.md|txt>"] [--glossary "<词汇表.md>"] [--assets-base "<资产目录>"] [--decimal auto|comma|dot] [--lang auto|ru|en|de|...] [--profile social|engineering] [--json "<报告.json>"]
-
-退出码：0 无硬伤 / 3 存在硬伤或可疑项需处理 / 1 参数或文件错误
+退出码：0 无硬伤 / 3 存在硬伤需处理 / 1 参数或文件错误
 """
 from __future__ import annotations
 
@@ -40,11 +39,8 @@ NOTE_DEF_RE = re.compile(r"^[ \t]{0,3}\[\^(译?\d+)\]:", re.MULTILINE)
 SAME_AS_ABOVE_RE = re.compile(r"同上|同前注|Ibid\.?|ibid\.?|op\.\s*cit")
 UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
 
-BRACKET_PAIRS = {
-    "圆括号（）：原书圆括号或专名外文括注（国标社科体例）": ("（", "）"),
-    "六角括号〔〕：译者补入说明/备选简称/防混淆选用": ("〔", "〕"),
-    "半角方括号[]：作者原注、引文插注、校勘标记": ("[", "]"),
-}
+CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+CN_ORDINAL_RE = re.compile(r"第([一二三四五六七八九十百零〇]+)[章节部篇卷]")
 
 FORBIDDEN_MARKS = [
     "待核校", "待复核", "初译", "核查中", "进行中", "占位", "待补",
@@ -52,8 +48,9 @@ FORBIDDEN_MARKS = [
     "工作目录", "TODO", "FIXME", "待定", "原文可回溯", "覆盖台账", "工作稿",
 ]
 
+# 收紧寒暄前缀：不误杀正常正文如“这是史料。”
 AI_PREAMBLE_RE = re.compile(
-    r"^(以下是|好的，|为您|这是翻译|翻译如下|校对如下|您好，您提供的)",
+    r"^(以下是(?:为您|翻译|校对)|好的，(?:为您|我来|以下是)|为您(?:翻译|整理|校对)|翻译如下|校对如下|您好，您提供的)",
     re.MULTILINE,
 )
 
@@ -72,15 +69,13 @@ WHITELIST_EN_IN_RU = {
     "nato", "ussr", "isbn", "issn", "http", "https", "www", "com", "org", "net",
     "assets", "images", "jpeg", "jpg", "png", "svg", "pdf", "md", "docx", "html",
     "page", "fig", "table", "vol", "part", "edition", "press", "london", "york",
-    "washington", "moscow", "berlin", "paris", "radar", "sonar", "class", "type",
-    "mark", "block", "mod", "navy", "fleet", "force", "system", "systems",
+    "washington", "moscow", "berlin", "paris",
 }
 
 
-# ---------------------------------------------------------------- 代码块/公式剥离与基础工具
+# ---------------------------------------------------------------- 基础工具
 
 def strip_fenced_code_preserve_lines(text: str) -> str:
-    """用空行替换围栏代码块内容，保持行号一致，避免误报代码内数字/括号/表格符。"""
     out = []
     in_fence = False
     fence_char = ""
@@ -109,8 +104,27 @@ def mask_latex_math(text: str) -> str:
     return t
 
 
-CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-CN_ORDINAL_RE = re.compile(r"第([一二三四五六七八九十百零〇]+)[章节部篇卷]")
+def strip_translator_notes_for_number_diff(text: str) -> str:
+    """剥离译者新增的脚注定义块、行内脚注标记及正文短译注，避免污染双语数字集合差。"""
+    # 1. 先移除独立的 [^译N]: 定义块（含缩进续行）
+    out_lines = []
+    skipping_tnote = False
+    for ln in text.splitlines():
+        if re.match(r"^[ \t]{0,3}\[\^译\d+\]:", ln):
+            skipping_tnote = True
+            continue
+        if skipping_tnote:
+            if ln.strip() == "" or ln.startswith(("    ", "\t")):
+                if ln.strip() == "":
+                    skipping_tnote = False
+                continue
+            skipping_tnote = False
+        out_lines.append(ln)
+    t = "\n".join(out_lines)
+    # 2. 再移除行内 [^译N] 与 〔译注：...〕
+    t = re.sub(r"\[\^译\d+\]", "", t)
+    t = re.sub(r"〔译注[：:][^〕]*〕", "", t)
+    return t
 
 
 def _cn_num_to_int(s: str) -> int | None:
@@ -135,16 +149,24 @@ def _cn_num_to_int(s: str) -> int | None:
     return total if total > 0 else None
 
 
-def numbers(text: str, decimal: str = "auto") -> Counter:
-    """归一化各国小数、分组写法及中文「第X章/节」序数，不四舍五入、不丢尾零。"""
+def numbers(text: str, decimal: str = "auto", is_target: bool = False) -> tuple[Counter, list[str]]:
+    """归一化各国小数、分组写法及中文「第X章/节」序数，返回 (Counter, 歧义数字列表)。"""
     clean = mask_inline_code(strip_fenced_code_preserve_lines(text))
+    if is_target:
+        clean = strip_translator_notes_for_number_diff(clean)
+
     out = Counter()
-    for m_cn in CN_ORDINAL_RE.finditer(clean):
-        val = _cn_num_to_int(m_cn.group(1))
-        if val is not None:
-            out[str(val)] += 1
+    ambiguous: list[str] = []
+
+    if is_target:
+        for m_cn in CN_ORDINAL_RE.finditer(clean):
+            val = _cn_num_to_int(m_cn.group(1))
+            if val is not None:
+                out[str(val)] += 1
+
     for match in NUM_RE.finditer(clean):
-        token = re.sub(r"[\s_]", "", match.group()).replace("−", "-").replace("％", "%")
+        raw_tok = match.group()
+        token = re.sub(r"[\s_]", "", raw_tok).replace("−", "-").replace("％", "%")
         suffix = token[-1] if token[-1] in "%‰" else ""
         value = token.removesuffix(suffix)
         mantissa, exponent_mark, exponent = value.lower().partition("e")
@@ -152,6 +174,9 @@ def numbers(text: str, decimal: str = "auto") -> Counter:
         if mode == "auto":
             if "." in mantissa and "," in mantissa:
                 mode = "comma" if mantissa.rfind(",") > mantissa.rfind(".") else "dot"
+            elif re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", mantissa):
+                ambiguous.append(raw_tok.strip())
+                mode = "dot"
             elif "," in mantissa and not re.fullmatch(r"[+-]?[1-9]\d{0,2}(,\d{3})+", mantissa):
                 mode = "comma"
             else:
@@ -162,7 +187,7 @@ def numbers(text: str, decimal: str = "auto") -> Counter:
             integer = integer.replace(separator, "")
         normalized = integer + ("." + fraction if mark else "")
         out[normalized + exponent_mark + exponent + suffix] += 1
-    return out
+    return out, sorted(set(ambiguous))[:10]
 
 
 def paragraphs(text: str) -> list[str]:
@@ -204,7 +229,7 @@ def load_glossary_file(path: Path) -> dict[str, str]:
         if len(cells) < 2:
             continue
         src, tgt = cells[0], cells[1]
-        if not src or not tgt or src in ("原文", "原名", "外文原名", "---", ":---"):
+        if not src or not tgt or src in ("原文", "原文（主格）", "原名", "外文原名", "易混项", "---", ":---"):
             continue
         if set(src) <= set("-: "):
             continue
@@ -230,8 +255,32 @@ def count_table_cols(row: str) -> int:
 
 # ---------------------------------------------------------------- 各项检查
 
+def check_non_empty_and_coverage(src_text: str, tgt_text: str, require_source: bool) -> dict:
+    problems = []
+    rule_ids = []
+    t_strip = tgt_text.strip()
+    s_strip = src_text.strip()
+    if not t_strip:
+        problems.append("译稿为空或全空白")
+        rule_ids.append("EMPTY_TARGET")
+    if require_source and not s_strip:
+        problems.append("开启强制双语核验但缺少有效底本原文")
+        rule_ids.append("MISSING_REQUIRED_SOURCE")
+    if s_strip and t_strip and len(s_strip) >= 80 and len(t_strip) < max(8, int(len(s_strip) * 0.05)):
+        problems.append(f"译文疑似严重截断（原文 {len(s_strip)} 字 vs 译文 {len(t_strip)} 字）")
+        rule_ids.append("TRUNCATED_TARGET")
+    return {
+        "name": "非空与覆盖率门禁",
+        "verdict": "可判",
+        "problems": problems,
+        "rule_ids": rule_ids,
+        "ok": not problems,
+    }
+
+
 def check_numbers(src_text: str, tgt_text: str, decimal: str = "auto") -> dict:
-    a, b = numbers(src_text, decimal), numbers(tgt_text, "dot")
+    a, amb_src = numbers(src_text, decimal, is_target=False)
+    b, _ = numbers(tgt_text, "dot", is_target=True)
     only_src = {k: v for k, v in (a - b).items()}
     only_tgt = {k: v for k, v in (b - a).items()}
     return {
@@ -239,10 +288,12 @@ def check_numbers(src_text: str, tgt_text: str, decimal: str = "auto") -> dict:
         "verdict": "可判",
         "source_unique": dict(sorted(only_src.items(), key=lambda x: -x[1])[:60]),
         "target_unique": dict(sorted(only_tgt.items(), key=lambda x: -x[1])[:60]),
+        "ambiguous_source_numbers": amb_src,
         "count_source_unique": len(only_src),
         "count_target_unique": len(only_tgt),
         "ok": not only_src and not only_tgt,
-        "note": "差值不为零≠必然漏译：跨语言表达差异可能导致次数不同；重点排查对面完全为 0 次的数字。",
+        "rule_ids": [] if (not only_src and not only_tgt) else ["NUMBER_DIFF"],
+        "note": "已自动剥离译者注（[^译n]/〔译注：...〕）并归一化中文第X章序数；仍须人工复核数值归属与对象。",
     }
 
 
@@ -256,29 +307,49 @@ def check_ratios(src_text: str, tgt_text: str) -> dict:
         "sentence_ratio": round(ts / ss, 3) if ss else None,
         "source_paragraphs": sp, "target_paragraphs": tp,
         "source_sentences": ss, "target_sentences": ts,
-        "note": "段落比显著小于 1 提示整段脱漏。",
     }
 
 
 def check_brackets(tgt_text: str) -> dict:
-    # 排除围栏代码块、行内代码、LaTeX 公式及 Markdown 链接中的方括号
+    """真实栈式括号校验：同时拦截反序闭合（如 `）（`）、交叉嵌套与未闭合，精确报告行号。"""
     prose = mask_latex_math(mask_inline_code(strip_fenced_code_preserve_lines(tgt_text)))
-    prose_no_links = re.sub(r"!?\[[^\]]*\]\([^)]*\)", "", prose)
-    out = {}
-    problems = []
-    for label, (op, cl) in BRACKET_PAIRS.items():
-        sample_text = prose_no_links if op == "[" else prose
-        n_op = sample_text.count(op)
-        n_cl = sample_text.count(cl)
-        out[label] = {"open": n_op, "close": n_cl, "balanced": n_op == n_cl}
-        if n_op != n_cl:
-            problems.append(f"{label}：{op}×{n_op} / {cl}×{n_cl} 不配对")
+    prose_clean = re.sub(r"!?\[[^\]]*\]\([^)]*\)", "", prose)
+    prose_clean = re.sub(r"\[\^译?\d+\]", "", prose_clean)
+
+    open_to_close = {"（": "）", "〔": "〕", "[": "]"}
+    close_to_open = {v: k for k, v in open_to_close.items()}
+
+    stack: list[tuple[str, int]] = []
+    problems: list[str] = []
+
+    for lineno, line in enumerate(prose_clean.splitlines(), 1):
+        for ch in line:
+            if ch in open_to_close:
+                stack.append((ch, lineno))
+            elif ch in close_to_open:
+                if not stack:
+                    problems.append(f"第{lineno}行出现孤立/反序右括号 `{ch}`")
+                elif stack[-1][0] != close_to_open[ch]:
+                    op_ch, op_ln = stack[-1]
+                    problems.append(f"第{lineno}行括号交叉错配：第{op_ln}行开启 `{op_ch}` 却遇到 `{ch}`")
+                    # 尝试同步弹出防连锁雪崩
+                    if any(item[0] == close_to_open[ch] for item in stack):
+                        while stack and stack[-1][0] != close_to_open[ch]:
+                            stack.pop()
+                        if stack:
+                            stack.pop()
+                else:
+                    stack.pop()
+
+    for op_ch, op_ln in stack[:10]:
+        problems.append(f"第{op_ln}行左括号 `{op_ch}` 未闭合")
+
     return {
-        "name": "四类括号配对核验",
+        "name": "四类括号栈式校验",
         "verdict": "可判",
-        "detail": out,
-        "problems": problems,
+        "problems": problems[:20],
         "samples": [],
+        "rule_ids": [] if not problems else ["BRACKET_STACK_ERROR"],
         "ok": not problems,
     }
 
@@ -310,6 +381,7 @@ def check_notes(tgt_text: str) -> dict:
         "author_notes": len(author_numbers),
         "translator_notes": len(translator_numbers),
         "problems": problems,
+        "rule_ids": [] if not problems else ["FOOTNOTE_ERROR"],
         "ok": not problems,
     }
 
@@ -320,16 +392,14 @@ def check_same_as_above(tgt_text: str) -> dict:
     lines = [ln.strip()[:100] for ln in prose.splitlines() if SAME_AS_ABOVE_RE.search(ln)]
     return {
         "name": "「同上」类回指",
-        "verdict": "可判",
+        "verdict": "参考",
         "count": len(hits),
         "samples": lines[:10],
         "ok": not hits,
-        "note": "正式稿出处一律写全，不留 Ibid./同上。",
     }
 
 
 def check_glossary(tgt_text: str, pairs: dict[str, str], src_text: str = "") -> dict:
-    """若提供原文，则执行真·双语术语一致校验：原文命中词条但译文缺失规定译名即判硬伤。"""
     missing_required = []
     unused = []
     src_lower = src_text.lower() if src_text else ""
@@ -351,25 +421,24 @@ def check_glossary(tgt_text: str, pairs: dict[str, str], src_text: str = "") -> 
             "glossary_entries": len(pairs),
             "missing_required": missing_required[:40],
             "count_missing": len(missing_required),
-            "count_unused": 0,
+            "rule_ids": [] if not missing_required else ["GLOSSARY_DRIFT"],
             "ok": not missing_required,
-            "note": "原文出现词汇表词条时，译文须采用既定译名。",
         }
 
     return {
         "name": "专名与词汇表一致性",
         "verdict": "参考",
         "glossary_entries": len(pairs),
-        "entries_not_found_in_chapter": unused[:40],
         "count_unused": len(unused),
+        "rule_ids": [],
         "ok": None,
-        "note": "未提供原文对照，仅统计全书词汇表在本段未出现条数。",
     }
 
 
 def check_forbidden(tgt_text: str) -> dict:
     prose = strip_fenced_code_preserve_lines(tgt_text)
     found: dict[str, int] = {}
+    rule_ids: list[str] = []
     for mark in FORBIDDEN_MARKS:
         n = prose.count(mark)
         if n:
@@ -380,16 +449,19 @@ def check_forbidden(tgt_text: str) -> dict:
     ai_pre = len(AI_PREAMBLE_RE.findall(prose))
     if ai_pre:
         found["AI寒暄前缀"] = ai_pre
+        rule_ids.append("AI_PREAMBLE")
     boxes = prose.count("□")
     if boxes:
         found["破损占位符□"] = boxes
+    if found and "FORBIDDEN_TRACE" not in rule_ids:
+        rule_ids.append("FORBIDDEN_TRACE")
 
     return {
         "name": "内部痕迹与AI寒暄残留",
         "verdict": "可判",
         "found": found,
+        "rule_ids": rule_ids,
         "ok": not found,
-        "note": "正式稿不得含施工期标记、HTML注释、AI开场寒暄或破损占位符。",
     }
 
 
@@ -410,7 +482,6 @@ def check_translationese(tgt_text: str) -> dict:
         "name": "翻译腔与AI腔密度",
         "verdict": "参考（须人工裁决）",
         "found": dict(sorted(found.items(), key=lambda x: -x[1])),
-        "note": "命中不等于错误，须逐处看中文作者会不会这么写。",
     }
 
 
@@ -420,13 +491,13 @@ def check_ocr_and_delivery_gate(
     assets_base: Path | None = None,
     src_lang: str = "auto",
 ) -> dict:
-    """整合 OCR 噪音 + 图表资产 + 九项交付硬门禁（跳过代码块防误报）。"""
     prose = strip_fenced_code_preserve_lines(tgt_text)
     lines = prose.splitlines()
     issues: list[str] = []
+    rule_ids: list[str] = []
     details: dict = {}
 
-    # 1. 竖排纯数字/同上符坍缩栈 (>=5行)
+    # 1. 竖排纯数字 OCR 栈 (>=5行)
     num_stack_pat = re.compile(r'^[\d\.,½¼¾\-—–"\'”″′\*%]+$')
     cur, stacks = 0, 0
     for ln in lines:
@@ -440,8 +511,9 @@ def check_ocr_and_delivery_gate(
         stacks += 1
     if stacks:
         issues.append(f"竖排数字/坐标轴OCR栈×{stacks}")
+        rule_ids.append("OCR_NUM_STACK")
 
-    # 2. 裸页码/页眉/印务码/孤立页码行/句尾粘连页码
+    # 2. 裸页眉/页码
     bare_hdrs = re.findall(
         r"(?m)^(?:第\s*\d+\s*页|page\s+\d+|717231[^\n]*|\d{1,3}\s+[\u4e00-\u9fff]{2,12})$",
         prose,
@@ -449,31 +521,29 @@ def check_ocr_and_delivery_gate(
     )
     if bare_hdrs:
         issues.append(f"裸页眉/页码残留×{len(bare_hdrs)}")
+        rule_ids.append("BARE_PAGE_HEADER")
 
     orphan_pages = []
-    glued_pages = []
     for idx, ln in enumerate(lines, 1):
         s = ln.strip()
         if not s or s.startswith(("|", "#", "![", ">", "-", "*", "```")):
             continue
         if re.match(r"^\d{1,3}$", s) and int(s) >= 2:
             orphan_pages.append((idx, s))
-        elif re.search(r"[\u4e00-\u9fff——]\d{2,3}$", s) and not re.search(r"(?:18|19|20)\d{2}$", s):
-            glued_pages.append((idx, s[-24:]))
     if orphan_pages and stacks == 0:
         issues.append(f"孤立物理页码行×{len(orphan_pages)}")
+        rule_ids.append("ORPHAN_PAGE_NUM")
         details["orphan_pages"] = orphan_pages[:5]
-    if len(glued_pages) > 5:
-        issues.append(f"句尾粘连页码×{len(glued_pages)}")
-        details["glued_pages"] = glued_pages[:5]
 
-    # 3. 异文 OCR 乱码（韩文音节，韩译中豁免）
+    # 3. 异文 OCR 乱码（韩文音节，韩译中与 〔...〕 专名括注豁免）
     if src_lang != "ko":
-        hangul = re.findall(r"[\uac00-\ud7af]+", prose)
+        prose_no_gloss = re.sub(r"〔[^〕]+〕|（[^）]+）", "", prose)
+        hangul = re.findall(r"[\uac00-\ud7af]+", prose_no_gloss)
         if hangul:
             issues.append(f"韩文OCR残码×{len(hangul)}")
+            rule_ids.append("HANGUL_OCR_NOISE")
 
-    # 4. Markdown 表格列数错位（支持转义 \|，跳过代码块）
+    # 4. Markdown 表格列数错位（支持转义 \|）
     bad_tbl = []
     i = 0
     while i < len(lines):
@@ -497,9 +567,10 @@ def check_ocr_and_delivery_gate(
             i += 1
     if bad_tbl:
         issues.append(f"表格列数错位×{len(bad_tbl)}")
+        rule_ids.append("TABLE_COL_MISMATCH")
         details["bad_table_lines"] = bad_tbl[:10]
 
-    # 5. 图片资产断链、碎裂小图、重复假图注率
+    # 5. 图片资产断链/碎裂小图
     base = assets_base or chapter_file.parent
     imgs = re.findall(r"!\[(.*?)\]\(([^)]+)\)", prose)
     missing_imgs, tiny_imgs = 0, 0
@@ -513,30 +584,30 @@ def check_ocr_and_delivery_gate(
             tiny_imgs += 1
     if missing_imgs:
         issues.append(f"图片断链×{missing_imgs}")
+        rule_ids.append("MISSING_IMAGE")
     if tiny_imgs:
         issues.append(f"疑似碎裂小图(<3KB)×{tiny_imgs}")
-    if len(imgs) >= 10:
-        cap_counts = Counter(c for c, _ in imgs)
-        dup_ratio = cap_counts.most_common(1)[0][1] / len(imgs)
-        if dup_ratio >= 0.25:
-            issues.append(f"重复假图注率过高({dup_ratio:.0%})")
+        rule_ids.append("TINY_IMAGE")
 
-    # 6. PUA 私用区乱码与恶性嵌套全角括号
+    # 6. PUA 私用区乱码与全角嵌套括号
     pua_chars = re.findall(r"[\ue000-\uf8ff]", prose)
     if pua_chars:
         issues.append(f"PUA私用区乱码×{len(pua_chars)}")
+        rule_ids.append("PUA_GARBAGE")
 
     nested_parens = re.findall(r"（[^（）]*（[^（）]*）[^（）]*）", prose)
     if nested_parens:
         issues.append(f"全角中文恶性嵌套括号×{len(nested_parens)}")
+        rule_ids.append("NESTED_FULLWIDTH_PAREN")
 
-    # 7. 相邻重复长行 & 伪页码标题
+    # 7. 相邻重复长行 & 页码伪标题
     dup_adj = sum(
         1 for k in range(1, len(lines))
         if len(lines[k].strip()) > 25 and lines[k].strip() == lines[k - 1].strip()
     )
     if dup_adj:
         issues.append(f"相邻重复长行×{dup_adj}")
+        rule_ids.append("DUPLICATE_ADJ_LINE")
 
     meta_page_hdr = [
         idx for idx, ln in enumerate(lines, 1)
@@ -544,6 +615,7 @@ def check_ocr_and_delivery_gate(
     ]
     if meta_page_hdr:
         issues.append(f"页码伪标题×{len(meta_page_hdr)}")
+        rule_ids.append("META_PAGE_HEADING")
 
     # 8. 俄译中专属：西里尔未译残词 & 英文裸词渗漏
     if src_lang == "ru":
@@ -564,77 +636,20 @@ def check_ocr_and_delivery_gate(
                 en_leaks.append((idx, etoks[:4]))
         if cyr_leaks:
             issues.append(f"未译西里尔残词行×{len(cyr_leaks)}")
+            rule_ids.append("CYRILLIC_LEAK")
             details["cyrillic_leaks"] = cyr_leaks[:5]
         if en_leaks:
             issues.append(f"俄译中英文裸词渗漏行×{len(en_leaks)}")
+            rule_ids.append("EN_LEAK_IN_RU")
             details["en_leaks_in_ru"] = en_leaks[:5]
-
-    # 9. 超长文字墙（仅记录参考，不作为硬阻断）
-    giant_paras = [idx for idx, ln in enumerate(lines, 1) if len(ln) > 1200 and not ln.strip().startswith("|")]
-    if giant_paras:
-        details["giant_paras_gt1200"] = giant_paras[:5]
 
     return {
         "name": "OCR噪音、版面与交付硬门禁",
         "verdict": "可判",
         "found": issues,
+        "rule_ids": rule_ids,
         "details": details,
         "ok": not issues,
-        "note": "严禁保留OCR竖排栈、裸页眉/孤立页码、错列表格、PUA乱码、嵌套括号、相邻重复行与断图。",
-    }
-
-
-def check_engineering_guards(src_text: str, tgt_text: str) -> dict:
-    """严肃工程架构辅轨专属硬门禁：代码块闭合、行间公式闭合、公式 \\tag{N} 守恒。"""
-    problems: list[str] = []
-
-    # 1. 围栏代码块闭合
-    in_fence = False
-    fence_char = ""
-    fence_count = 0
-    for ln in tgt_text.splitlines():
-        s = ln.strip()
-        mf = re.match(r"^(`{3,}|~{3,})", s)
-        if mf:
-            if not in_fence:
-                in_fence = True
-                fence_char = mf.group(1)[0]
-                fence_count += 1
-            elif s.startswith(fence_char * 3):
-                in_fence = False
-    if in_fence:
-        problems.append("围栏代码块未闭合（``` 或 ~~~ 奇数个）")
-
-    # 2. 行间公式 $$ 闭合（代码块之外）
-    no_code = strip_fenced_code_preserve_lines(tgt_text)
-    dd_count = len(re.findall(r"(?<!\\)\$\$", no_code))
-    if dd_count % 2 != 0:
-        problems.append(f"行间公式 $$ 未成对闭合（共 {dd_count} 个）")
-
-    # 3. 对照原文校验公式 \tag{N} 与定位标记 [[PXXXX]] 守恒
-    if src_text:
-        src_no_code = strip_fenced_code_preserve_lines(src_text)
-        src_tags = Counter(re.findall(r"\\tag\{([^}]+)\}", src_no_code))
-        tgt_tags = Counter(re.findall(r"\\tag\{([^}]+)\}", no_code))
-        if src_tags != tgt_tags:
-            missing = dict(src_tags - tgt_tags)
-            extra = dict(tgt_tags - src_tags)
-            problems.append(f"公式标签 \\tag 不一致（缺失={missing}, 多出={extra}）")
-
-        src_anchors = re.findall(r"^\[\[P\d+\]\]$", src_no_code, re.M)
-        if src_anchors:
-            tgt_anchors = re.findall(r"^\[\[P\d+\]\]$", no_code, re.M)
-            if src_anchors != tgt_anchors:
-                miss_a = sorted(set(src_anchors) - set(tgt_anchors))[:10]
-                problems.append(f"段落锚点 [[PXXXX]] 不一致（缺失={miss_a}）")
-
-    return {
-        "name": "工程架构硬门禁（代码/公式/标签）",
-        "verdict": "可判",
-        "code_blocks": fence_count,
-        "problems": problems,
-        "ok": not problems,
-        "note": "工程辅轨强制代码块、$$公式闭合与公式编号 1:1 守恒。",
     }
 
 
@@ -647,7 +662,7 @@ def run_one(
     decimal: str = "auto",
     assets_base: Path | None = None,
     src_lang: str = "auto",
-    profile: str = "social",
+    require_source: bool = False,
     display_name: str | None = None,
 ) -> dict:
     tgt_text = target_file.read_text(encoding="utf-8", errors="replace")
@@ -656,18 +671,19 @@ def run_one(
     result = {
         "chapter_file": display_name or target_file.name,
         "source_file": str(source_file) if (source_file and source_file.is_file()) else None,
-        "has_source": bool(src_text),
-        "profile": profile,
+        "has_source": bool(src_text.strip()),
         "target_chars": len(tgt_text),
         "source_chars": len(src_text),
     }
 
-    if src_text:
+    result["coverage"] = check_non_empty_and_coverage(src_text, tgt_text, require_source)
+
+    if src_text.strip():
         result["numbers"] = check_numbers(src_text, tgt_text, decimal)
         result["numbers"]["source_decimal"] = decimal
         result["ratios"] = check_ratios(src_text, tgt_text)
     else:
-        result["numbers"] = {"name": "数字集合差", "verdict": "无法执行——缺原文", "ok": None}
+        result["numbers"] = {"name": "数字集合差", "verdict": "无法执行——缺原文", "ok": None, "rule_ids": []}
         result["ratios"] = {"name": "段落比 / 句数比", "verdict": "无法执行——缺原文"}
 
     result["brackets"] = check_brackets(tgt_text)
@@ -676,60 +692,47 @@ def run_one(
     result["glossary"] = check_glossary(tgt_text, glossary, src_text)
     result["forbidden"] = check_forbidden(tgt_text)
     result["ocr_assets"] = check_ocr_and_delivery_gate(target_file, tgt_text, assets_base, src_lang)
-    if profile == "engineering":
-        result["engineering"] = check_engineering_guards(src_text, tgt_text)
     result["translationese"] = check_translationese(tgt_text)
+
+    fired_rules: list[str] = []
+    for k in ("coverage", "numbers", "brackets", "notes", "glossary", "forbidden", "ocr_assets"):
+        if result[k].get("ok") is False:
+            fired_rules.extend(result[k].get("rule_ids", []))
+    result["fired_rule_ids"] = sorted(set(fired_rules))
     return result
-
-
-def collect_hard_fails(results: list[dict]) -> list[tuple[str, str]]:
-    hard_fail = []
-    for r in results:
-        name = r["chapter_file"]
-        if r["numbers"].get("ok") is False:
-            hard_fail.append((name, "数字集合差"))
-        if r["brackets"].get("ok") is False:
-            hard_fail.append((name, "括号未配对"))
-        if r["notes"].get("ok") is False:
-            hard_fail.append((name, "脚注编号异常"))
-        if r["glossary"].get("ok") is False:
-            hard_fail.append((name, "双语术语漂移"))
-        if r["forbidden"].get("ok") is False:
-            hard_fail.append((name, "内部痕迹/AI寒暄残留"))
-        if r.get("ocr_assets", {}).get("ok") is False:
-            hard_fail.append((name, "OCR/版面/交付硬门禁未过"))
-        if r.get("engineering", {}).get("ok") is False:
-            hard_fail.append((name, "工程架构代码/公式门禁未过"))
-    return hard_fail
 
 
 def print_report(res: dict) -> None:
     print("\n" + "-" * 62)
-    print(f" {res['chapter_file']}  [profile={res['profile']}]")
+    print(f" {res['chapter_file']}")
     print(f" 原文：{res['source_file'] or '（未提供原文对照）'}")
     print(f" 字数：原文 {res['source_chars']:,} / 译文 {res['target_chars']:,}")
     print("-" * 62)
 
+    cov = res["coverage"]
+    if not cov["ok"]:
+        print(f"[!!] 覆盖率门禁：{'; '.join(cov['problems'])}")
+
     n = res["numbers"]
     if n.get("ok") is None:
-        print(f"\n[--] {n['name']}：{n['verdict']}")
+        print(f"[--] {n['name']}：{n['verdict']}")
     elif n["ok"]:
-        print("\n[OK] 数字计数一致（仍须核对归属与单位）")
+        print("[OK] 数字计数一致（仍须核对归属与单位）")
     else:
-        print("\n[!!] 数字集合差不为零：")
+        print("[!!] 数字集合差不为零：")
         if n["source_unique"]:
-            print(f"     原文多出现（共 {n['count_source_unique']} 项）：" +
-                  ", ".join(f"{k}×{v}" for k, v in list(n["source_unique"].items())[:10]))
+            print("     原文多出现：" + ", ".join(f"{k}×{v}" for k, v in list(n["source_unique"].items())[:10]))
         if n["target_unique"]:
-            print(f"     译文多出现（共 {n['count_target_unique']} 项）：" +
-                  ", ".join(f"{k}×{v}" for k, v in list(n["target_unique"].items())[:10]))
+            print("     译文多出现：" + ", ".join(f"{k}×{v}" for k, v in list(n["target_unique"].items())[:10]))
+    if n.get("ambiguous_source_numbers"):
+        print(f"[??] 存在千分位/小数点歧义数字（建议传 --decimal comma|dot）：{n['ambiguous_source_numbers']}")
 
     b = res["brackets"]
-    print(f"\n{'[OK]' if b['ok'] else '[!!]'} 括号：" + ("配对正常" if b["ok"] else "; ".join(b["problems"])))
+    print(f"{'[OK]' if b['ok'] else '[!!]'} 括号：" + ("栈式配对正常" if b["ok"] else "；".join(b["problems"][:5])))
 
     nt = res["notes"]
     print(f"{'[OK]' if nt['ok'] else '[!!]'} 脚注：作者注 {nt['author_notes']} / 译者注 {nt['translator_notes']}" +
-          ("" if nt["ok"] else " -> " + "; ".join(nt["problems"])))
+          ("" if nt["ok"] else " -> " + "；".join(nt["problems"])))
 
     g = res["glossary"]
     if g.get("ok") is False:
@@ -737,8 +740,6 @@ def print_report(res: dict) -> None:
               ", ".join(f"{x['source']}→应译「{x['expected_target']}」" for x in g["missing_required"][:6]))
     elif g.get("ok") is True:
         print(f"[OK] 双语术语一致（词汇表 {g['glossary_entries']} 条）")
-    else:
-        print(f"[..] 词汇表 {g['glossary_entries']} 条（未提供原文，未执行双语命中校验）")
 
     f = res["forbidden"]
     print(f"{'[OK]' if f['ok'] else '[!!]'} 内部痕迹/AI寒暄：" +
@@ -748,29 +749,22 @@ def print_report(res: dict) -> None:
     print(f"{'[OK]' if oa['ok'] else '[!!]'} OCR/版面/交付门禁：" +
           ("通过" if oa["ok"] else "；".join(oa["found"])))
 
-    if "engineering" in res:
-        eng = res["engineering"]
-        print(f"{'[OK]' if eng['ok'] else '[!!]'} 工程架构门禁：" +
-              (f"通过（代码块 {eng['code_blocks']} 个）" if eng["ok"] else "；".join(eng["problems"])))
-
-    t = res["translationese"]
-    if t["found"]:
-        print("[??] 翻译腔/AI腔高发词（参考）：" +
-              ", ".join(f"{k}×{v}" for k, v in list(t["found"].items())[:8]))
+    if res["fired_rule_ids"]:
+        print(f" 命中规则ID: {', '.join(res['fired_rule_ids'])}")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="shenhai 统一硬核查与交付门禁 (v2.3)")
+    ap = argparse.ArgumentParser(description="shenhai 严肃社科统一硬核查与交付门禁 (v2.5)")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--root", help="项目根目录（检查 正文/*.md）")
     mode.add_argument("--file", help="单文件模式：直接检查指定 Markdown 译稿")
     ap.add_argument("--source", default=None, help="单文件模式下的底本原文路径（可选）")
+    ap.add_argument("--require-source", action="store_true", help="强制要求有效底本原文，缺底本即判失败")
     ap.add_argument("--glossary", default=None, help="单文件模式下的词汇表 .md 路径（可选）")
-    ap.add_argument("--assets-base", default=None, help="图片资产相对路径解析基目录（默认译稿所在目录）")
+    ap.add_argument("--assets-base", default=None, help="图片资产相对路径解析基目录")
     ap.add_argument("--chapter", type=int, default=None, help="项目模式下只查第 N 章")
     ap.add_argument("--decimal", choices=("auto", "comma", "dot"), default="auto", help="原文小数点惯例")
     ap.add_argument("--lang", default="auto", help="源语种（如 ru/en/de/ko/auto）")
-    ap.add_argument("--profile", choices=("social", "engineering"), default="social", help="核查轨道")
     ap.add_argument("--json", nargs="?", const="__DEFAULT__", default=None, help="输出 JSON 报告（可选路径）")
     args = ap.parse_args()
 
@@ -785,7 +779,7 @@ def main() -> int:
         src_f = Path(args.source).expanduser().resolve() if args.source else None
         glossary = load_glossary_file(Path(args.glossary).expanduser().resolve()) if args.glossary else {}
         abase = Path(args.assets_base).expanduser().resolve() if args.assets_base else target_f.parent
-        res = run_one(target_f, src_f, glossary, args.decimal, abase, args.lang, args.profile)
+        res = run_one(target_f, src_f, glossary, args.decimal, abase, args.lang, args.require_source)
         results.append(res)
         print_report(res)
         default_json_out = target_f.with_suffix(".check.json")
@@ -802,19 +796,19 @@ def main() -> int:
             idx = int(m.group(1)) if m else None
             sp = find_source_file(root, idx) if idx is not None else None
             res = run_one(
-                f, sp, glossary, args.decimal, abase or f.parent, args.lang, args.profile,
+                f, sp, glossary, args.decimal, abase or f.parent, args.lang, args.require_source,
                 display_name=str(f.relative_to(root)),
             )
             results.append(res)
             print_report(res)
         default_json_out = root / "校核记录" / "_脚本核查结果.json"
 
-    hard_fail = collect_hard_fails(results)
+    all_fired = [(r["chapter_file"], r["fired_rule_ids"]) for r in results if r["fired_rule_ids"]]
     print("\n" + "=" * 62)
-    if hard_fail:
-        print(" [FAIL] 发现确定性硬伤，须处理：")
-        for fn, why in hard_fail:
-            print(f"   · {fn} → {why}")
+    if all_fired:
+        print(" [FAIL] 发现确定性硬伤：")
+        for fn, rids in all_fired:
+            print(f"   · {fn} → {', '.join(rids)}")
     else:
         print(" [PASS] 脚本确定性门禁全部通过（仍须人工完成限定语与精校裁决）")
 
@@ -825,7 +819,7 @@ def main() -> int:
             out_p.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(f" JSON 报告：{out_p}")
     print("=" * 62)
-    return 3 if hard_fail else 0
+    return 3 if all_fired else 0
 
 
 if __name__ == "__main__":

@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-clean.py — shenhai 确定性后处理清洗工具
-安全修复机械噪音（严格跳过 Markdown 围栏代码块内部）：
-  1. 替换常见 OCR/韩文私用区（PUA）书名号字符；
-  2. 剥离独占一行的孤立物理页码（默认 >=2 且 <=9999，跳过表格/标题/列表/代码块）；
-  3. 修复 Markdown 管道表格列数错位（保留转义竖线 \\|，不足补空列、超出合并末列）；
-  4. 规整多余连续空行。
+clean.py — shenhai 无损确定性清洗与破表只读诊断工具 (v2.5 Hardened)
+
+安全红线（吸收 Codex 审计结论，彻底杜绝静默数据损失）：
+  1. 默认仅执行 100% 无损可逆修复：PUA 私用区书名号替换（\\U000f0814→《 等）、换行归一化、多余空行规整；
+  2. 严禁删除正文中的裸数字行（例如年份 1945、档案编号）；仅在显式传 --strip-page-markers 时，
+     才剥离带明确分页外框的页码行（如 `- 42 -`、`— 42 —`、`第 42 页`），且严格跳过代码块内部；
+  3. 严禁自动用分号拼合错列表格或补空列！表格列错位一律仅输出只读位置报告（table_mismatches），
+     交由人工或 Agent 对照原文无损修复；
+  4. 支持 --dry-run（只输出报告不改文件）；写入前校验原文件 SHA-256 哈希防并发脏写。
 
 用法：
-  python scripts/clean.py "<译稿.md>" --in-place
-  python scripts/clean.py "<译稿.md>" --out "<清洗后.md>"
+  python scripts/clean.py "<译稿.md>" --out "<清洗后.md>" [--strip-page-markers] [--dry-run]
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -31,10 +34,18 @@ PUA_REPLACEMENTS = {
 }
 
 UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
+# 仅匹配带明确分页外框的页码行，绝不匹配裸数字（如 1945）
+EXPLICIT_PAGE_MARKER_RE = re.compile(
+    r"^(?:[-－—–]+\s*\d{1,4}\s*[-－—–]+|第\s*\d{1,4}\s*页|page\s+\d{1,4})$",
+    re.IGNORECASE,
+)
+
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()[:16]
 
 
 def split_md_table_row(row: str) -> list[str]:
-    """按未转义管道符切分 Markdown 表格行，保留单元格内 \\|。"""
     s = row.strip()
     if s.startswith("|"):
         s = s[1:]
@@ -43,20 +54,55 @@ def split_md_table_row(row: str) -> list[str]:
     return [c.strip() for c in UNESCAPED_PIPE_RE.split(s)]
 
 
-def count_md_table_cols(row: str) -> int:
-    return len(split_md_table_row(row))
+def diagnose_tables(lines: list[str]) -> list[dict]:
+    """只读诊断 Markdown 表格列数错位（严格跳过代码块，绝不篡改表格单元格）。"""
+    findings: list[dict] = []
+    in_fence = False
+    fence_char = ""
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i].strip()
+        mf = re.match(r"^(`{3,}|~{3,})", s)
+        if mf:
+            if not in_fence:
+                in_fence = True
+                fence_char = mf.group(1)[0]
+            elif s.startswith(fence_char * 3):
+                in_fence = False
+            i += 1
+            continue
+
+        if not in_fence and s.startswith("|") and s.endswith("|") and len(s) > 2:
+            block: list[tuple[int, str]] = []
+            while i < n and lines[i].strip().startswith("|") and lines[i].strip().endswith("|") and len(lines[i].strip()) > 2:
+                block.append((i + 1, lines[i].strip()))
+                i += 1
+            expected = None
+            for _, r in block[:3]:
+                if re.match(r"^\|[\s:\-\|]+\|$", r):
+                    expected = len(split_md_table_row(r))
+                    break
+            if expected is None:
+                expected = len(split_md_table_row(block[0][1]))
+            for ln_no, r in block:
+                actual = len(split_md_table_row(r))
+                if actual != expected:
+                    findings.append({"line": ln_no, "expected_cols": expected, "actual_cols": actual})
+        else:
+            i += 1
+    return findings
 
 
 def clean_markdown_text(
     text: str,
     strip_pua: bool = True,
-    strip_orphan_pages: bool = True,
-    fix_tables: bool = True,
+    strip_page_markers: bool = False,
 ) -> tuple[str, dict]:
-    stats = {
+    stats: dict = {
         "pua_replaced": 0,
-        "orphan_pages_removed": 0,
-        "table_rows_fixed": 0,
+        "page_markers_removed": 0,
+        "table_mismatches": [],
     }
 
     text = re.sub(r"\r\n?", "\n", text)
@@ -68,11 +114,10 @@ def clean_markdown_text(
                 text = text.replace(bad, good)
 
     lines = text.splitlines()
-
-    # Pass 1: 剥离孤立物理页码（跳过代码块内部）
-    pass1: list[str] = []
+    out_lines: list[str] = []
     in_fence = False
     fence_char = ""
+
     for ln in lines:
         s = ln.strip()
         mf = re.match(r"^(`{3,}|~{3,})", s)
@@ -82,110 +127,68 @@ def clean_markdown_text(
                 fence_char = mf.group(1)[0]
             elif s.startswith(fence_char * 3):
                 in_fence = False
-            pass1.append(ln)
+            out_lines.append(ln)
             continue
 
-        if not in_fence and strip_orphan_pages and re.match(r"^[-－—–\s]*(\d{1,4})[-－—–\s]*$", s):
-            num_m = re.search(r"\d+", s)
-            if num_m and int(num_m.group()) >= 2:
-                stats["orphan_pages_removed"] += 1
-                continue
-        pass1.append(ln)
-
-    if not fix_tables:
-        cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(pass1)).strip() + "\n"
-        return cleaned, stats
-
-    # Pass 2: 修复 Markdown 表格列数错位（严格跳过代码块内部）
-    pass2: list[str] = []
-    in_fence = False
-    fence_char = ""
-    i = 0
-    n = len(pass1)
-    while i < n:
-        ln = pass1[i]
-        s = ln.strip()
-        mf = re.match(r"^(`{3,}|~{3,})", s)
-        if mf:
-            if not in_fence:
-                in_fence = True
-                fence_char = mf.group(1)[0]
-            elif s.startswith(fence_char * 3):
-                in_fence = False
-            pass2.append(ln)
-            i += 1
+        if not in_fence and strip_page_markers and EXPLICIT_PAGE_MARKER_RE.match(s):
+            stats["page_markers_removed"] += 1
             continue
+        out_lines.append(ln)
 
-        if not in_fence and s.startswith("|") and s.endswith("|") and len(s) > 2:
-            block: list[str] = []
-            while i < n and pass1[i].strip().startswith("|") and pass1[i].strip().endswith("|") and len(pass1[i].strip()) > 2:
-                block.append(pass1[i].strip())
-                i += 1
-
-            target_cols = None
-            for r in block[:3]:
-                if re.match(r"^\|[\s:\-\|]+\|$", r):
-                    target_cols = count_md_table_cols(r)
-                    break
-            if target_cols is None:
-                target_cols = count_md_table_cols(block[0])
-
-            for r in block:
-                cells = split_md_table_row(r)
-                if len(cells) != target_cols:
-                    stats["table_rows_fixed"] += 1
-                    is_sep = bool(re.match(r"^\|[\s:\-\|]+\|$", r))
-                    if is_sep:
-                        cells = ["---"] * target_cols
-                    elif len(cells) < target_cols:
-                        cells.extend([""] * (target_cols - len(cells)))
-                    else:
-                        cells = cells[: target_cols - 1] + ["；".join(c for c in cells[target_cols - 1 :] if c)]
-                    r = "| " + " | ".join(cells) + " |"
-                pass2.append(r)
-        else:
-            pass2.append(ln)
-            i += 1
-
-    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(pass2)).strip() + "\n"
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip() + "\n"
+    stats["table_mismatches"] = diagnose_tables(cleaned.splitlines())
     return cleaned, stats
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="shenhai 确定性后处理清洗工具")
-    ap.add_argument("file", help="待清洗 Markdown 文件路径")
-    ap.add_argument("--in-place", action="store_true", help="原地写回")
-    ap.add_argument("--out", default=None, help="输出到新文件路径")
-    ap.add_argument("--no-pua", action="store_true", help="不替换 PUA 字符")
-    ap.add_argument("--no-orphan-pages", action="store_true", help="不剥离孤立页码")
-    ap.add_argument("--no-fix-tables", action="store_true", help="不修复表格列错位")
+    ap = argparse.ArgumentParser(description="shenhai 无损确定性清洗与破表只读诊断工具 (v2.5)")
+    ap.add_argument("file", help="待处理 Markdown 文件路径")
+    ap.add_argument("--out", default=None, help="输出到新文件路径（推荐，避免覆写原稿）")
+    ap.add_argument("--in-place", action="store_true", help="显式原地写回（写入前校验原文件 SHA-256）")
+    ap.add_argument("--dry-run", action="store_true", help="只输出统计与诊断，不写入文件")
+    ap.add_argument("--no-pua", action="store_true", help="不替换 PUA 书名号")
+    ap.add_argument("--strip-page-markers", action="store_true", help="显式剥离带分页外框的页码行（如 - 42 - / 第 42 页；绝不删裸数字年份）")
     args = ap.parse_args()
 
     src = Path(args.file).expanduser().resolve()
-    if not src.exists():
+    if not src.is_file():
         print(f"[ERR] 找不到文件: {src}")
         return 1
 
-    raw = src.read_text(encoding="utf-8", errors="replace")
+    raw_bytes = src.read_bytes()
+    before_hash = sha256_bytes(raw_bytes)
+    raw = raw_bytes.decode("utf-8", errors="replace")
+
     cleaned, stats = clean_markdown_text(
         raw,
         strip_pua=not args.no_pua,
-        strip_orphan_pages=not args.no_orphan_pages,
-        fix_tables=not args.no_fix_tables,
+        strip_page_markers=args.strip_page_markers,
     )
+    changed = cleaned != re.sub(r"\r\n?", "\n", raw)
 
-    if args.in_place:
-        src.write_text(cleaned, encoding="utf-8")
-        dest = src
-    elif args.out:
-        dest = Path(args.out).expanduser().resolve()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(cleaned, encoding="utf-8")
-    else:
-        dest = src.with_name(src.stem + "_cleaned" + src.suffix)
-        dest.write_text(cleaned, encoding="utf-8")
+    report = {
+        "source": str(src),
+        "before_hash": before_hash,
+        "changed": changed,
+        "dry_run": args.dry_run,
+        **stats,
+    }
 
-    print(json.dumps({"file": str(dest), **stats}, ensure_ascii=False, indent=2))
+    if not args.dry_run:
+        if args.in_place:
+            if sha256_bytes(src.read_bytes()) != before_hash:
+                print("[ERR] 写入前检测到源文件发生并发变动，已中止原地写入。")
+                return 5
+            dest = src
+        elif args.out:
+            dest = Path(args.out).expanduser().resolve()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            dest = src.with_name(src.stem + "_cleaned" + src.suffix)
+        dest.write_text(cleaned, encoding="utf-8")
+        report["output"] = str(dest)
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 

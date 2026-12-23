@@ -40,8 +40,7 @@ INTERNAL_NOTE_PATTERNS = [
 ]
 
 STRIP_NOISE_PATTERNS = [
-    re.compile(r"^<!--\s*Page\s*\d+\s*-->$", re.IGNORECASE),
-    re.compile(r"^[-－—–]?\s*\d{1,4}\s*[-－—–]?$"),
+    re.compile(r"^<!--\s*(?:PDF_)?P(?:age)?\s*:?\s*\d+\s*-->$", re.IGNORECASE),
     re.compile(r"^\[Provider:earticle\].*$", re.IGNORECASE),
 ]
 
@@ -87,6 +86,7 @@ def typst_escape_content(s: str) -> str:
 
 
 def strip_internal_notes(text: str, strip_long_bold: bool = True) -> str:
+    """仅在文档顶部元数据头区（正文首个 # 标题之前）剥离施工备忘，严禁误删正文中正常的 > 注意：引文或独立数字年份。"""
     text = (
         text.replace("\U000f0814", "《")
         .replace("\U000f0815", "》")
@@ -99,8 +99,9 @@ def strip_internal_notes(text: str, strip_long_bold: bool = True) -> str:
     in_meta_block = False
     in_fence = False
     fence_char = ""
+    seen_body_heading = False
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         s = line.strip()
         mf = re.match(r"^(`{3,}|~{3,})", s)
         if mf:
@@ -115,13 +116,19 @@ def strip_internal_notes(text: str, strip_long_bold: bool = True) -> str:
             out.append(line)
             continue
 
-        if not in_meta_block and any(p.search(line) for p in INTERNAL_NOTE_PATTERNS):
-            in_meta_block = True
-            continue
-        if in_meta_block:
-            if s == "" or line.startswith(">") or line.startswith("  "):
-                continue
+        if s.startswith("# "):
+            seen_body_heading = True
             in_meta_block = False
+
+        # 仅在首个 # 标题之前且前 20 行内剥离文件头施工元数据块，正文绝不误删
+        if not seen_body_heading and idx < 20:
+            if not in_meta_block and any(p.search(line) for p in INTERNAL_NOTE_PATTERNS):
+                in_meta_block = True
+                continue
+            if in_meta_block:
+                if s == "" or line.startswith(">") or line.startswith("  "):
+                    continue
+                in_meta_block = False
 
         if any(p.match(s) for p in STRIP_NOISE_PATTERNS):
             continue
@@ -206,7 +213,6 @@ def generate_typst_document(
         + ["JetBrains Mono", "DejaVu Sans Mono", "Fira Code"]
     )
 
-    header_start_page = 2 if style == "book" else 1
     h1_break = "#pagebreak(weak: true)" if style == "book" else "#v(1.2em)"
     h1_size = "17pt" if style == "book" else "14pt"
     h1_align_open = "#align(center)[" if style == "book" else "#block(sticky: true)["
@@ -214,28 +220,31 @@ def generate_typst_document(
     h1_vbot = "#v(1.0cm)" if style == "book" else "#v(0.5em)"
 
     header_typ = f"""// ============================================================
-// shenhai Typst Publishing Engine (v2.4) — style={style}, trim={trim}
+// shenhai Typst Publishing Engine (v2.5) — style={style}, trim={trim}
 // ============================================================
 
 #set document(title: "{title_str}", author: "{author_str}")
+#let in_body = state("in_body", {"false" if style == "book" else "true"})
 
 #set page(
   width: {t['w']}mm,
   height: {t['h']}mm,
   margin: (top: {t['top']}mm, bottom: {t['bottom']}mm, inside: {t['inside']}mm, outside: {t['outside']}mm),
   header: context {{
-    let p = counter(page).get().first()
-    if p > {header_start_page} {{
-      align(if calc.even(p) {{ left }} else {{ right }})[
-        #text(font: ({kai_fonts}), size: 8.5pt, fill: rgb("#555555"))[{title_c}]
-      ]
-      v(-0.6em)
-      line(length: 100%, stroke: 0.4pt + luma(200))
+    if in_body.get() {{
+      let p = counter(page).get().first()
+      if p > 1 {{
+        align(if calc.even(p) {{ left }} else {{ right }})[
+          #text(font: ({kai_fonts}), size: 8.5pt, fill: rgb("#555555"))[{title_c}]
+        ]
+        v(-0.6em)
+        line(length: 100%, stroke: 0.4pt + luma(200))
+      }}
     }}
   }},
   footer: context {{
-    let p = counter(page).get().first()
-    if p > {header_start_page} {{
+    if in_body.get() {{
+      let p = counter(page).get().first()
       align(center)[#text(size: 9pt, fill: rgb("#333333"))[#p]]
     }}
   }},
@@ -336,74 +345,93 @@ def generate_typst_document(
 """
 
     pages = [header_typ]
+    orig_title_c = typst_escape_content(orig_title_raw) if orig_title_raw else ""
 
     if style == "paper":
         meta_lines = []
         if author_c:
-            meta_lines.append(f"作者：{author_c}")
+            meta_lines.append("作者：" + author_c)
         if translator_c:
-            meta_lines.append(f"译者：{translator_c}")
+            meta_lines.append("译者：" + translator_c)
         meta_joined = "　｜　".join(meta_lines)
-        pages.append(f"""
-#block(width: 100%, below: 1.2em)[
-  #set par(first-line-indent: 0em)
-  #line(length: 100%, stroke: 1pt + rgb("#111111"))
-  #v(0.6em)
-  #text(font: ({heading_fonts}), size: 18pt, weight: "bold")[{title_c}]
-  {"#v(0.35em)\n  #text(font: (" + kai_fonts + "), size: 10pt, fill: rgb(\"#444444\"))[" + typst_escape_content(orig_title_raw) + "]" if orig_title_raw else ""}
-  {"#v(0.45em)\n  #text(font: (" + kai_fonts + "), size: 10pt)[" + meta_joined + "]" if meta_joined else ""}
-  #v(0.5em)
-  #line(length: 100%, stroke: 0.5pt + luma(160))
-]
-""")
+        orig_block = (
+            '#v(0.35em)\n  #text(font: (' + kai_fonts + '), size: 10pt, fill: rgb("#444444"))[' + orig_title_c + ']'
+            if orig_title_c else ""
+        )
+        meta_block = (
+            '#v(0.45em)\n  #text(font: (' + kai_fonts + '), size: 10pt)[' + meta_joined + ']'
+            if meta_joined else ""
+        )
+        pages.append(
+            "\n#block(width: 100%, below: 1.2em)[\n"
+            '  #set par(first-line-indent: 0em)\n'
+            '  #line(length: 100%, stroke: 1pt + rgb("#111111"))\n'
+            "  #v(0.6em)\n"
+            f'  #text(font: ({heading_fonts}), size: 18pt, weight: "bold")[{title_c}]\n'
+            f"  {orig_block}\n"
+            f"  {meta_block}\n"
+            "  #v(0.5em)\n"
+            "  #line(length: 100%, stroke: 0.5pt + luma(160))\n"
+            "]\n"
+        )
     else:
         if with_titlepage:
-            pages.append(f"""
-#align(center + horizon)[
-  #set par(first-line-indent: 0em)
-  #text(font: ({heading_fonts}), size: 22pt, weight: "bold")[{title_c}]
-  {"#v(0.6cm)\n  #text(font: (" + kai_fonts + "), size: 11pt, fill: rgb(\"#444444\"))[" + typst_escape_content(orig_title_raw) + "]" if orig_title_raw else ""}
-  #v(1.4cm)
-  {"#text(font: (" + kai_fonts + "), size: 12.5pt)[作者：" + author_c + "]" if author_c else ""}
-  {"#v(0.5cm)\n  #text(font: (" + kai_fonts + "), size: 11.5pt)[译者：" + translator_c + "]" if translator_c else ""}
-]
-#pagebreak()
-""")
+            orig_tp = (
+                '#v(0.6cm)\n  #text(font: (' + kai_fonts + '), size: 11pt, fill: rgb("#444444"))[' + orig_title_c + ']'
+                if orig_title_c else ""
+            )
+            author_tp = (
+                '#text(font: (' + kai_fonts + '), size: 12.5pt)[作者：' + author_c + ']'
+                if author_c else ""
+            )
+            trans_tp = (
+                '#v(0.5cm)\n  #text(font: (' + kai_fonts + '), size: 11.5pt)[译者：' + translator_c + ']'
+                if translator_c else ""
+            )
+            pages.append(
+                "\n#align(center + horizon)[\n"
+                "  #set par(first-line-indent: 0em)\n"
+                f'  #text(font: ({heading_fonts}), size: 22pt, weight: "bold")[{title_c}]\n'
+                f"  {orig_tp}\n"
+                "  #v(1.4cm)\n"
+                f"  {author_tp}\n"
+                f"  {trans_tp}\n"
+                "]\n#pagebreak()\n"
+            )
             if orig_title_raw or orig_pub_raw or source_note_raw:
                 info_rows = []
                 if orig_title_raw:
-                    info_rows.append(f"原书名：{typst_escape_content(orig_title_raw)}")
+                    info_rows.append("原书名：" + orig_title_c)
                 if orig_pub_raw:
-                    info_rows.append(f"原版出版信息：{typst_escape_content(orig_pub_raw)}")
+                    info_rows.append("原版出版信息：" + typst_escape_content(orig_pub_raw))
                 if source_note_raw:
-                    info_rows.append(f"底本说明：{typst_escape_content(source_note_raw)}")
-                info_rows.append("本译本仅供学术研究与交流参考。")
+                    info_rows.append("底本说明：" + typst_escape_content(source_note_raw))
                 info_body = " \\\n      ".join(info_rows)
-                pages.append(f"""
-#align(bottom)[
-  #block(
-    stroke: (top: 0.5pt + luma(180)),
-    inset: (top: 10pt),
-    width: 100%,
-    {{
-      set par(first-line-indent: 0em)
-      text(size: 9pt, fill: rgb("#444444"))[
-        {info_body}
-      ]
-    }}
-  )
-]
-#pagebreak()
-""")
+                pages.append(
+                    "\n#align(bottom)[\n"
+                    "  #block(\n"
+                    "    stroke: (top: 0.5pt + luma(180)),\n"
+                    "    inset: (top: 10pt),\n"
+                    "    width: 100%,\n"
+                    "    {\n"
+                    "      set par(first-line-indent: 0em)\n"
+                    '      text(size: 9pt, fill: rgb("#444444"))[\n'
+                    f"        {info_body}\n"
+                    "      ]\n"
+                    "    }\n"
+                    "  )\n"
+                    "]\n#pagebreak()\n"
+                )
         if with_toc:
-            pages.append("""
-#outline(
-  title: [目　录],
-  indent: 1.5em,
-  depth: 2,
-)
-#pagebreak()
-""")
+            pages.append(
+                "\n#outline(\n"
+                "  title: [目　录],\n"
+                "  indent: 1.5em,\n"
+                "  depth: 2,\n"
+                ")\n#pagebreak()\n"
+            )
+        # 进入正文：开启页眉页脚并重置页码从 1 起计
+        pages.append("\n#in_body.update(true)\n#counter(page).update(1)\n")
 
     pages.append(body_typ)
     return "\n".join(pages)
