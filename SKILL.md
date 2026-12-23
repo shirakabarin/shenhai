@@ -2,7 +2,7 @@
 name: shenhai
 description: 严肃社会科学著作外译中通用 AI Agent Skill（历史学、政治学、经济学、社会学、档案文献与学术论文）。以系统功能语言学（SFL）与芒迪评价理论为理论上游，锚定三正交基底（事实锚点、姿态罗盘、语域分层），配套确定性 Python 语义预处理（PDF/EPUB/FB2/MD）、全书专名扫描、术语变更增量状态机、硬门禁核查与开源 Typst 成书工具链。不适用于文学小说情感类、计算机工程或工程造价。
 metadata:
-  version: "2.4-SocialScience-Pure"
+  version: "2.5-SocialScience-Pure"
 ---
 
 # shenhai — 严肃社会科学外译中操作规程（通用 AI Agent 核心入口）

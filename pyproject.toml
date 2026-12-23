@@ -1,6 +1,6 @@
 [project]
 name = "shenhai"
-version = "2.4.0"
+version = "2.5.0"
 description = "Universal AI Agent Skill for serious social science & historical translation into Simplified Chinese."
 readme = "README.md"
 license = { text = "MIT" }
