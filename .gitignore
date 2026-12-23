@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+_tmp*/
+*.pdf
+*.epub
+*.fb2
+.env
+.DS_Store
+Thumbs.db
